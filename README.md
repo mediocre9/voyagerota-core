@@ -1,3 +1,6 @@
+> [!NOTE]
+> The deployed alpha version follows the [`unstable`](https://github.com/mediocre9/voyagerota-core/tree/unstable) branch. The architecture diagram on `main` is old now.
+
 # VoyagerOTA
 
 Backend platform for managing over-the-air (OTA) firmware releases for embedded devices.
