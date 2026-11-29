@@ -22,6 +22,8 @@ import { ReleaseCacheService } from "./cache.service";
 import * as DeviceReportDAL from "@dal/device.report.dal";
 import { PromotionGuardDTO } from "@schemas/release.schema";
 import * as LimitsService from "./limits.service";
+import * as ProjectDeviceDAL from "@dal/project.device.dal";
+import { StorageManager } from "./storage.manager";
 
 /**
  * @description currently under development
@@ -131,6 +133,25 @@ export class ArtifactReleaseService {
     return release.getPublicId();
   }
 
+  // why a release of the project can't be deleted, null when it can....
+  public async deleteGuard(projectId: number): Promise<(release: Release) => string | null> {
+    const [productions, running] = await Promise.all([
+      ReleaseDAL.findTopProductionReleases(projectId, 2),
+      ProjectDeviceDAL.findRunningVersions(projectId),
+    ]);
+    const [current, previous] = productions.map((release) => release.getId());
+    return (release) => {
+      if (release.getId() === current) return "Devices run the current production release.";
+      if (release.getId() === previous) {
+        return "Revoking the current release falls back to this one.";
+      }
+      if (release.isRevoked() && running.has(release.getVersion())) {
+        return "Devices still run it and need it to roll back.";
+      }
+      return null;
+    };
+  }
+
   public async removeRelease(pathParam: ReleaseIdPathParam): Promise<void> {
     const { releaseId } = pathParam;
 
@@ -139,8 +160,22 @@ export class ArtifactReleaseService {
       throw new ApiError("Release not found!", StatusCodes.NOT_FOUND);
     }
 
-    if (release.isProduction()) {
-      throw new ApiError("Production release cannot be deleted!", StatusCodes.BAD_REQUEST);
+    // old production and revoked releases can go too, only the ones devices still need stay....
+    const blocked = (await this.deleteGuard(release.getProjectForeignKeyId()))(release);
+    if (blocked) {
+      throw new ApiError(blocked, StatusCodes.CONFLICT);
+    }
+
+    if (release.isProduction() || release.isRevoked()) {
+      const artifact = await ArtifactDAL.findArtifactByReleaseId(release.getId());
+      await ReleaseDAL.deleteReleaseWithArtifact(release.getId());
+      Logger.info("Release successfully deleted");
+      if (artifact) {
+        await StorageManager.destroy(artifact.getFileName(), { onDirectory: "storage" }).catch(
+          (error: Error) => Logger.warn(`Release file not removed: ${error.message}`),
+        );
+      }
+      return;
     }
 
     if (release.isDraft() || release.isStaging()) {
@@ -180,7 +215,8 @@ export class ArtifactReleaseService {
       limit ?? 10,
       offset ?? 0,
     );
-    return releases.map((e) => e.toDTO());
+    const guard = await this.deleteGuard(project.getId());
+    return releases.map((e) => ({ ...e.toDTO(), deleteBlocked: guard(e) }));
   }
 
   public async countReleases(

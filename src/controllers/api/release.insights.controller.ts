@@ -21,13 +21,14 @@ export class ReleaseInsightsController {
   async detail(_: Request, response: Response<unknown, ReleaseLocals>, next: NextFunction) {
     try {
       const { project, release } = response.locals;
-      const [withArtifact, devices, rollout] = await Promise.all([
+      const [withArtifact, devices, rollout, guard] = await Promise.all([
         ReleaseDAL.findReleaseWithArtifact(release.getPublicId()),
         this._devices.releaseDevices(project, release),
         this._devices.rollout(project),
+        this._release.deleteGuard(project.getId()),
       ]);
       response.status(StatusCodes.OK).json({
-        release: withArtifact!.toDTO(),
+        release: { ...withArtifact!.toDTO(), deleteBlocked: guard(release) },
         rollout: rollout[release.getPublicId()],
         devices,
         status: status(StatusCodes.OK),

@@ -120,3 +120,12 @@ export async function findInOtherProjects(
     ],
   });
 }
+
+// firmware versions the project's devices report right now....
+export async function findRunningVersions(projectId: number): Promise<Set<string>> {
+  const devices = await ProjectDevice.findAll({
+    where: { project_id_fk: projectId, status: { [Op.ne]: "revoked" } },
+    attributes: ["firmware_version"],
+  });
+  return new Set(devices.map((device) => device.firmware_version).filter((v): v is string => !!v));
+}
