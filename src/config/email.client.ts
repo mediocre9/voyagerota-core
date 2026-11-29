@@ -27,6 +27,8 @@ export function emailLinks() {
     site,
     docs,
     privacy: `${site}/privacy`,
+    // 6.0.0 is a pre-release on github, the library manager still has 5.x....
+    sdk: "https://github.com/mediocre9/VoyagerOTAClient/releases/tag/v6.0.0",
   };
 }
 
@@ -145,7 +147,11 @@ export function getWelcomeTemplate(firstName?: string | null): string {
   <p style="margin:0 0 10px;font-size:12px;font-weight:600;color:#71717a;text-transform:uppercase;letter-spacing:0.4px;">Your first update in 4 steps</p>
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 26px;">
   ${step(1, "Create a project", "to get its project ID and API key.")}
-  ${step(2, "Add VoyagerOTAClient", "to your sketch from the Arduino Library Manager.")}
+  ${step(
+    2,
+    "Download VoyagerOTAClient",
+    `<a href="${links.sdk}" style="color:#15803d;font-weight:500;">6.0.0 (pre-release)</a> and add the ZIP in the Arduino IDE.`,
+  )}
   ${step(3, "Flash a staging board", "and approve it in the dashboard.")}
   ${step(4, "Upload a build,", "test it on staging, then promote it to production.")}
   </table>
