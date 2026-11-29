@@ -54,7 +54,8 @@ three entries with `node --import tsx` (no `tsx` CLI, it adds a 56 MB parent pro
 ## Product rules
 
 - Free service, one set of limits in `src/config/limits.ts`: 3 projects per account,
-  5 devices per project, 40 releases per project, 25 updates of history per device.
+  3 devices per project, 25 releases per project, 25 updates of history per device.
+  The web keeps the same numbers in `voyagerota-web` `src/lib/limits.ts`, change both.
   A reached limit throws `LimitError` (409 with `limit`). There are no paid plans.
 - Active device = approved and seen in the last 30 days (or never seen yet).
   Waiting devices are capped per project at the device limit.
@@ -68,9 +69,15 @@ three entries with `node --import tsx` (no `tsx` CLI, it adds a 56 MB parent pro
 - Promotion gate: at least one staging device reported success, plus the typed version
   (or force). Test results reset when the binary changes.
 - Revoke rolls devices back to the previous production release (`isRollback`).
+- Releases can be deleted except: the current production release, the one before it
+  (rollback target) and a revoked release a device still runs (needed for `isRollback`).
+  `deleteGuard()` in the release service gives the reason, the API sends it as `deleteBlocked`.
 - Failure alerts: dashboard always, email once per release, optional auto-revoke.
-- Deleted projects can be restored for 30 days, then the purge removes them.
-  Restoring a project whose name was taken renames it "name (restored)".
+- Deleting a project is permanent: `PROJECT_RESTORE_DAYS=0` (default) purges it right after
+  the storage worker removes its files. Projects with a production release or approved devices
+  need "delete <name>" and a Clerk reverification, checked on the server. The restore code
+  stays for reuse (set the days above 0), restoring a project whose name was taken renames it
+  "name (restored)".
 - Dormant cleanup: idle projects get notices by email with a signed keep link,
   production projects are never touched. `DORMANT_DRY_RUN=true` only logs.
 
