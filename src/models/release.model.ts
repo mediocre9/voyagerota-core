@@ -32,6 +32,8 @@ export interface ReleaseAttributesDTO {
   revokedAt?: Date | null;
   deletionScheduledAt?: Date | null;
   artifact?: ArtifactDTO;
+  // why it can't be deleted right now, null or missing when it can....
+  deleteBlocked?: string | null;
 }
 
 export class Release extends Model<InferAttributes<Release>, InferCreationAttributes<Release>> {
