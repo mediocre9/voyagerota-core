@@ -394,3 +394,24 @@ export async function clearStaleNotice(releaseId: number): Promise<void> {
     { where: { id: releaseId } },
   );
 }
+
+// the newest production releases, the current one first....
+export async function findTopProductionReleases(
+  projectId: number,
+  count: number,
+): Promise<readonly Release[]> {
+  return await Release.findAll({
+    where: { project_id_fk: projectId, channel: "production" },
+    order: [["flatten_version", "DESC"]],
+    limit: count,
+    attributes: ["id"],
+  });
+}
+
+// removes a release with its artifact row, outcomes go with it and reports keep their history....
+export async function deleteReleaseWithArtifact(releaseId: number): Promise<void> {
+  await Release.sequelize!.transaction(async (transaction) => {
+    await Artifact.destroy({ where: { release_id_fk: releaseId }, transaction, force: true });
+    await Release.destroy({ where: { id: releaseId }, transaction, force: true });
+  });
+}
