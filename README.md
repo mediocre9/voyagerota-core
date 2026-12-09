@@ -112,7 +112,7 @@ void loop() {
 ### Legacy Version
 
 > [!NOTE]
-> The very first version of VoyagerOTA is kept as is on the read-only [`legacy`](https://github.com/mediocre9/voyagerota-core/tree/legacy) branch, along with its [architecture diagram](https://github.com/mediocre9/voyagerota-core/blob/legacy/docs/docs.png). It used the 5.x client sdk, ran every worker and cron as a separate process, and stored firmware on the server's own disk.
+> Where it all started: the first version of VoyagerOTA, written line by line from scratch by its author, is kept on the read-only [`legacy`](https://github.com/mediocre9/voyagerota-core/tree/legacy) branch along with its [architecture diagram](https://github.com/mediocre9/voyagerota-core/blob/legacy/docs/docs.png).
 
 ## License
 
