@@ -6,6 +6,7 @@ import {
   InferCreationAttributes,
   Model,
   NonAttribute,
+  Transaction,
 } from "sequelize";
 import { Artifact } from "./artifact.model";
 import { Project } from "./project.model";
@@ -26,8 +27,13 @@ export interface ReleaseAttributesDTO {
   changeLog: string;
   channel: ReleaseChannel;
   createdAt?: Date | null;
+  stagedAt?: Date | null;
   releasedAt?: Date | null;
+  revokedAt?: Date | null;
+  deletionScheduledAt?: Date | null;
   artifact?: ArtifactDTO;
+  // why it can't be deleted right now, null or missing when it can....
+  deleteBlocked?: string | null;
 }
 
 export class Release extends Model<InferAttributes<Release>, InferCreationAttributes<Release>> {
@@ -41,7 +47,13 @@ export class Release extends Model<InferAttributes<Release>, InferCreationAttrib
   declare deleted_at: Date | null;
   declare created_at: Date | null;
   declare released_at: Date | null;
+  declare staged_at?: Date | null;
+  declare revoked_at?: Date | null;
+  declare deletion_scheduled_at?: Date | null;
+  declare stale_notice?: "warned" | "reminded" | null;
+  declare updated_at?: Date | null;
   declare Artifacts?: Artifact[];
+  declare Project?: NonAttribute<Project>;
 
   getId() {
     return this.getDataValue("id")!;
@@ -98,7 +110,10 @@ export class Release extends Model<InferAttributes<Release>, InferCreationAttrib
       version: this.getDataValue("version")!,
       changeLog: this.getDataValue("change_log")!,
       createdAt: this.getDataValue("created_at")!,
+      stagedAt: this.getDataValue("staged_at") ?? null,
       releasedAt: this.getDataValue("released_at") ?? null,
+      revokedAt: this.getDataValue("revoked_at") ?? null,
+      deletionScheduledAt: this.getDataValue("deletion_scheduled_at") ?? null,
       artifact:
         this.Artifacts && this.Artifacts[0]
           ? {
@@ -162,6 +177,22 @@ Release.init(
       type: DataTypes.DATE,
       allowNull: true,
     },
+    staged_at: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
+    revoked_at: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
+    deletion_scheduled_at: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
+    stale_notice: {
+      type: DataTypes.STRING(16),
+      allowNull: true,
+    },
   },
   {
     sequelize: db,
@@ -175,11 +206,28 @@ Release.init(
   },
 );
 
-async function _releaseCallBackHook(release: Release): Promise<void> {
+// runs inside the caller's transaction, otherwise it races the transaction on the same project row....
+async function _releaseCallBackHook(
+  release: Release,
+  options: { transaction?: Transaction | null },
+): Promise<void> {
   await Project.update(
-    { last_activity: new Date(), is_suspended: false },
-    { where: { id: release.getProjectForeignKeyId() } },
+    {
+      last_activity: new Date(),
+      is_suspended: false,
+      deletion_scheduled_at: null,
+      dormant_notice: null,
+    },
+    { where: { id: release.getProjectForeignKeyId() }, transaction: options.transaction },
   );
+
+  // any change to the release itself cancels its own scheduled deletion....
+  if (release.getDataValue("deletion_scheduled_at") || release.getDataValue("stale_notice")) {
+    await Release.update(
+      { deletion_scheduled_at: null, stale_notice: null },
+      { where: { id: release.getId() }, transaction: options.transaction },
+    );
+  }
 }
 
 Release.afterCreate(_releaseCallBackHook);

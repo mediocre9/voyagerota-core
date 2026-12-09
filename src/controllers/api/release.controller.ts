@@ -1,4 +1,3 @@
-import { EnvConfig } from "@config/config";
 import { ProjectIdPathParam, ProjectIdPathParamSchema } from "@schemas/project.schema";
 import {
   ReleaseBaseQueryParam,
@@ -11,9 +10,12 @@ import {
   ReleaseArtifactIdPathParamsSchema,
   ReleaseIdPathParamSchema,
   ReleaseIdPathParam,
+  PromotionGuardSchema,
 } from "@schemas/release.schema";
+import * as ReleaseDAL from "@dal/release.dal";
+import * as semver from "semver";
 import { ArtifactReleaseService } from "@services/release.service";
-import { ApiError } from "@utils/error";
+import { DeviceLocals } from "@middlewares/device.auth";
 import { NextFunction, Request, Response } from "express";
 import { getReasonPhrase, StatusCodes } from "http-status-codes";
 import prettyBytes from "pretty-bytes";
@@ -57,7 +59,8 @@ export class ArtifactReleaseController {
   ): Promise<void> {
     try {
       const params = await ReleaseArtifactIdPathParamsSchema.parseAsync(request.params);
-      await this._release.promoteToProduction(params);
+      const guard = await PromotionGuardSchema.parseAsync(request.body ?? {});
+      await this._release.promoteToProduction(params, guard);
       response.status(StatusCodes.OK).json({
         message: `Release has been locked and promoted to production!`,
         status: {
@@ -119,8 +122,10 @@ export class ArtifactReleaseController {
       const param = await ProjectIdPathParamSchema.parseAsync(request.params);
       const query = await ReleaseBaseQueryParamSchema.parseAsync(request.query);
       const releases = await this._release.getAllReleases(param, query);
+      const total = await this._release.countReleases(param, query);
       response.status(StatusCodes.OK).json({
         releases: releases,
+        total: total,
         status: {
           reason: getReasonPhrase(StatusCodes.OK),
           code: StatusCodes.OK,
@@ -132,56 +137,42 @@ export class ArtifactReleaseController {
   }
 
   async getLatestRelease(
-    request: Request<undefined, undefined, undefined, ReleaseChannelQueryParam>,
-    response: Response,
+    request: Request<Record<string, string>, unknown, unknown, ReleaseChannelQueryParam>,
+    response: Response<unknown, DeviceLocals>,
     next: NextFunction,
   ): Promise<void> {
     try {
-      const apiKey = request.get("x-api-key");
-      const projectId = request.get("x-project-id");
-
-      if (!apiKey && !projectId) {
-        throw new ApiError(
-          "x-api-key and x-project-id header is required!",
-          StatusCodes.BAD_REQUEST,
-        );
-      }
-
-      if (!apiKey) {
-        throw new ApiError("x-api-key header is required!", StatusCodes.BAD_REQUEST);
-      }
-
-      if (!projectId) {
-        throw new ApiError("x-project-id header is required!", StatusCodes.BAD_REQUEST);
-      }
-
       const query = await ReleaseChannelQueryParamSchema.parseAsync(request.query);
-      const release = await this._release.getLatestRelease(query, projectId, apiKey);
+      const release = await this._release.getLatestRelease(query, response.locals.project);
 
-      if (!release) {
-        response.status(StatusCodes.ACCEPTED).json({
-          message: "Processing to fetch latest release . . . .",
-          status: {
-            reason: getReasonPhrase(StatusCodes.ACCEPTED),
-            code: StatusCodes.ACCEPTED,
-          },
-        });
-        return;
+      // same origin the device used to reach us, so the link is always reachable for it
+      // (LAN ip, domain behind nginx...), instead of a configured BASE_URL like localhost....
+      const origin = `${request.protocol}://${request.get("host")}`;
+      const downloadURL = `${origin}${request.baseUrl}/releases/${release.id}/artifacts/${release.artifact?.id}/download`;
+      const { createdAt: _, ...publicRelease } = release;
+
+      // a device running a revoked release is told to go back, even though it's an older version....
+      const deviceVersion = request.get("x-firmware-version")?.trim();
+      let rollback = false;
+      if (deviceVersion && semver.valid(deviceVersion) && deviceVersion !== release.version) {
+        const running = await ReleaseDAL.findProjectReleaseByVersion(
+          response.locals.project.getId(),
+          deviceVersion,
+        );
+        rollback = Boolean(running?.isRevoked()) && semver.lt(release.version, deviceVersion);
       }
 
-      release.artifact!.prettySize = prettyBytes(release.artifact!.size);
-      release.changeLog = await marked.marked(release.changeLog);
-      delete release.createdAt;
-      const downloadURL = `${EnvConfig.BASE_URL}/internal/api/v1/releases/${release?.id}/artifacts/${release?.artifact?.id}/download`;
-      const releaseWithDownloadUrl = {
-        ...release,
-        artifact: {
-          ...release?.artifact,
-          downloadURL: downloadURL,
-        },
-      };
       response.status(StatusCodes.OK).json({
-        release: releaseWithDownloadUrl,
+        release: {
+          ...publicRelease,
+          rollback: rollback,
+          changeLog: await marked.marked(release.changeLog),
+          artifact: {
+            ...release.artifact,
+            prettySize: prettyBytes(release.artifact?.size ?? 0),
+            downloadURL: downloadURL,
+          },
+        },
         status: {
           reason: getReasonPhrase(StatusCodes.OK),
           code: StatusCodes.OK,

@@ -1,30 +1,31 @@
 import { User } from "@models/user.model";
 import { Nullable } from "../types";
 
-export type GoogleOAuthUserData = {
+export async function findUserByPublicId(publicId: string): Promise<Nullable<User>> {
+  return await User.findOne({ where: { public_id: publicId } });
+}
+
+export type ExternalUserData = {
   username: string;
   email: string;
-  googleId: string;
-  googleProfilePic: string;
+  pictureUrl?: string;
 };
 
-export async function createOAuthUser(data: GoogleOAuthUserData): Promise<[User, boolean]> {
-  const { email, googleId, googleProfilePic, username } = data;
-  const [user, isNewAccount] = await User.findOrCreate({
-    where: {
-      google_id: googleId,
-    },
+export async function findOrCreateUserByEmail(
+  data: ExternalUserData,
+): Promise<{ user: User; created: boolean }> {
+  const [user, created] = await User.findOrCreate({
+    where: { email: data.email },
     defaults: {
-      username: username,
-      email: email,
-      google_id: googleId,
-      picture_url: googleProfilePic,
+      username: data.username,
+      email: data.email,
+      picture_url: data.pictureUrl,
     },
   });
 
-  return [user, isNewAccount];
+  return { user, created };
 }
 
-export async function findUserByPublicId(publicId: string): Promise<Nullable<User>> {
-  return await User.findOne({ where: { public_id: publicId } });
+export async function findUserById(id: number): Promise<Nullable<User>> {
+  return await User.findByPk(id);
 }

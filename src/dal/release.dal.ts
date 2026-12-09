@@ -1,8 +1,11 @@
 import { Release, ReleaseChannel } from "@models/release.model";
+import { DeviceReleaseOutcome } from "@models/device.outcome.model";
 import { Op } from "sequelize";
 import { Transaction } from "sequelize";
 import sequelize from "sequelize";
 import { Artifact } from "@models/artifact.model";
+import { Project } from "@models/project.model";
+import { User } from "@models/index";
 import { Nullable } from "../types";
 
 export async function createRelease(
@@ -52,8 +55,17 @@ export async function updateReleaseChannel(
   channel: ReleaseChannel,
   transaction?: Transaction,
 ): Promise<void> {
+  // remember when each stage was reached, for the release timeline....
+  const stamps =
+    channel === "staging"
+      ? { staged_at: new Date() }
+      : channel === "revoked"
+        ? { revoked_at: new Date() }
+        : channel === "draft"
+          ? { staged_at: null }
+          : {};
   await Release.update(
-    { channel: channel },
+    { channel: channel, ...stamps },
     {
       where: {
         public_id: releaseId,
@@ -62,6 +74,21 @@ export async function updateReleaseChannel(
       transaction: transaction,
     },
   );
+
+  // back to draft means the binary is gone, so earlier test results belong to a different build....
+  if (channel === "draft") {
+    const release = await Release.findOne({
+      where: { public_id: releaseId },
+      attributes: ["id"],
+      transaction: transaction,
+    });
+    if (release) {
+      await DeviceReleaseOutcome.destroy({
+        where: { release_id_fk: release.id },
+        transaction: transaction,
+      });
+    }
+  }
 }
 
 export async function setProductionReleaseDate(
@@ -250,9 +277,10 @@ export async function getLatestReleaseByProjectId(
   return release;
 }
 
-export async function getLatestProductionRelease(): Promise<Nullable<Release>> {
+export async function getLatestProductionRelease(projectId: number): Promise<Nullable<Release>> {
   const release = await Release.findOne({
     where: {
+      project_id_fk: projectId,
       channel: "production",
     },
     order: [[sequelize.col("flatten_version"), "DESC"]],
@@ -267,5 +295,123 @@ export async function getReleaseById(releaseId: number): Promise<Nullable<Releas
       id: releaseId,
     },
     order: [[sequelize.col("flatten_version"), "DESC"]],
+  });
+}
+
+export async function countReleases(
+  projectId: number,
+  channel: ReleaseChannel | "all",
+): Promise<number> {
+  return await Release.count({
+    where: channel === "all" ? { project_id_fk: projectId } : { project_id_fk: projectId, channel },
+  });
+}
+
+export async function findReleaseWithArtifact(publicId: string): Promise<Nullable<Release>> {
+  return await Release.findOne({
+    where: { public_id: publicId },
+    include: [
+      {
+        model: Artifact,
+        attributes: ["public_id", "hash", "original_filename", "filename", "size"],
+      },
+    ],
+  });
+}
+
+export async function findProjectReleaseByVersion(
+  projectId: number,
+  version: string,
+): Promise<Nullable<Release>> {
+  return await Release.findOne({ where: { project_id_fk: projectId, version } });
+}
+
+export async function updateChangelog(releaseId: string, changelog: string): Promise<void> {
+  await Release.update(
+    { change_log: changelog },
+    { where: { public_id: releaseId }, individualHooks: true },
+  );
+}
+
+// draft and staging releases nobody touched since the given date, of projects that shipped before....
+export async function findStaleReleases(date: Date, limit: number): Promise<readonly Release[]> {
+  return await Release.findAll({
+    include: [
+      { model: Artifact, as: "Artifacts", required: false },
+      {
+        model: Project,
+        as: "Project",
+        required: true,
+        include: [
+          { model: User, as: "User" },
+          {
+            model: Release,
+            as: "Releases",
+            required: true,
+            attributes: ["id"],
+            where: { channel: { [Op.in]: ["production", "revoked"] } },
+          },
+        ],
+      },
+    ],
+    where: {
+      channel: { [Op.in]: ["draft", "staging"] },
+      updated_at: { [Op.lte]: date },
+    },
+    limit: limit,
+  });
+}
+
+// silent so the notice itself doesn't count as activity on the release....
+export async function updateStaleNotice(
+  releaseId: number,
+  notice: "warned" | "reminded",
+  scheduledAt: Date | null,
+): Promise<void> {
+  await Release.update(
+    { stale_notice: notice, deletion_scheduled_at: scheduledAt },
+    { where: { id: releaseId }, silent: true },
+  );
+}
+
+export async function findReleasesDueForDeletion(
+  date: Date,
+  limit: number,
+): Promise<readonly Release[]> {
+  return await Release.findAll({
+    where: {
+      channel: "draft",
+      stale_notice: "warned",
+      deletion_scheduled_at: { [Op.lte]: date },
+    },
+    limit: limit,
+  });
+}
+
+export async function clearStaleNotice(releaseId: number): Promise<void> {
+  await Release.update(
+    { stale_notice: null, deletion_scheduled_at: null },
+    { where: { id: releaseId } },
+  );
+}
+
+// the newest production releases, the current one first....
+export async function findTopProductionReleases(
+  projectId: number,
+  count: number,
+): Promise<readonly Release[]> {
+  return await Release.findAll({
+    where: { project_id_fk: projectId, channel: "production" },
+    order: [["flatten_version", "DESC"]],
+    limit: count,
+    attributes: ["id"],
+  });
+}
+
+// removes a release with its artifact row, outcomes go with it and reports keep their history....
+export async function deleteReleaseWithArtifact(releaseId: number): Promise<void> {
+  await Release.sequelize!.transaction(async (transaction) => {
+    await Artifact.destroy({ where: { release_id_fk: releaseId }, transaction, force: true });
+    await Release.destroy({ where: { id: releaseId }, transaction, force: true });
   });
 }

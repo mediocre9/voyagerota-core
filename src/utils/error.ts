@@ -14,3 +14,15 @@ export class ApiError extends Error {
     }
   }
 }
+
+export type LimitKind = "projects" | "devices" | "releases";
+
+// 409 with the limit's name so the dashboard can explain which limit was reached....
+export class LimitError extends ApiError {
+  constructor(
+    message: string,
+    public readonly limit: LimitKind,
+  ) {
+    super(message, StatusCodes.CONFLICT);
+  }
+}

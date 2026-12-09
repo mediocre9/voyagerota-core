@@ -3,6 +3,7 @@ import * as ArtifactDAL from "@dal/artifact.dal";
 import * as ProjectDAL from "@dal/project.dal";
 import * as ReleaseDAL from "@dal/release.dal";
 import { ArtifactDTO } from "@models/release.model";
+import { Project } from "@models/project.model";
 import { ReleaseArtifactIdPathParams, ReleaseIdPathParam } from "@schemas/release.schema";
 import { StorageManager } from "@services/storage.manager";
 import { ApiError } from "@utils/error";
@@ -27,6 +28,8 @@ const storage = multer.diskStorage({
   },
 });
 
+export type DownloadableArtifact = { path: string; size: number; filename: string };
+
 export const MAX_FILE_SIZE_IN_BYTES = 8e6; // 8mb in bytes....
 export const upload = multer({ storage: storage });
 
@@ -44,7 +47,7 @@ export class ArtifactStorageService {
       throw new ApiError("Release not found!", StatusCodes.BAD_REQUEST);
     }
 
-    const artifact = await ArtifactDAL.findArtifactById(artifactId);
+    const artifact = await ArtifactDAL.findReleaseArtifactById(release.getId(), artifactId);
 
     if (!artifact) {
       throw new ApiError("Artifact not found!", StatusCodes.NOT_FOUND);
@@ -84,28 +87,51 @@ export class ArtifactStorageService {
     }
   }
 
-  public async getBinaryFilePath(params: ReleaseArtifactIdPathParams): Promise<string> {
+  // releasedOnly: devices only get processed staging/production builds, dashboard can get drafts....
+  public async getDownloadableArtifact(
+    params: ReleaseArtifactIdPathParams,
+    project: Project,
+    { releasedOnly }: { releasedOnly: boolean } = { releasedOnly: true },
+  ): Promise<DownloadableArtifact> {
     const { releaseId, artifactId } = params;
     const release = await ReleaseDAL.findReleaseByPublicId(releaseId);
-    if (!release) {
-      throw new ApiError("Release not found!", StatusCodes.BAD_REQUEST);
+    const isDownloadableRelease =
+      release !== null &&
+      release.getProjectForeignKeyId() === project.getId() &&
+      (!releasedOnly || release.isStaging() || release.isProduction());
+
+    if (!isDownloadableRelease) {
+      throw new ApiError("Release not found!", StatusCodes.NOT_FOUND);
     }
 
-    const artifact = await ArtifactDAL.findArtifactById(artifactId);
-
-    if (!artifact) {
-      throw new ApiError("artifact not found!", StatusCodes.NOT_FOUND);
+    const artifact = await ArtifactDAL.findReleaseArtifactById(release.getId(), artifactId);
+    if (!artifact || (releasedOnly && !artifact.isProcessed())) {
+      throw new ApiError("Artifact not found!", StatusCodes.NOT_FOUND);
     }
 
-    const pathToFile = path.join(
-      StorageManager.DEFAULT_STORAGE_DIRECTORY_PATH,
-      artifact.getFileName(),
-    );
-
-    return pathToFile;
+    return {
+      path: path.join(StorageManager.DEFAULT_STORAGE_DIRECTORY_PATH, artifact.getFileName()),
+      size: artifact.getFileSize(),
+      filename: artifact.getFileName(),
+    };
   }
 
   public async save(
+    file: Pick<
+      Express.Multer.File,
+      "filename" | "originalname" | "mimetype" | "size" | "fieldname"
+    >,
+    param: ReleaseIdPathParam,
+  ): Promise<ArtifactDTO> {
+    try {
+      return await this._save(file, param);
+    } catch (error) {
+      await StorageManager.discardUpload(file.filename);
+      throw error;
+    }
+  }
+
+  private async _save(
     file: Pick<
       Express.Multer.File,
       "filename" | "originalname" | "mimetype" | "size" | "fieldname"
@@ -145,6 +171,9 @@ export class ArtifactStorageService {
         StatusCodes.CONFLICT,
       );
     }
+
+    // the file is in r2 before its record exists, a failure after this leaves an orphan the cron removes....
+    await StorageManager.commitUpload(file.filename);
 
     const artifact = await ArtifactDAL.createOrUpdate(release.getId(), {
       filename: file.filename,

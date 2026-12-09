@@ -5,11 +5,13 @@ import {
   ReleaseIdPathParamSchema,
 } from "@schemas/release.schema";
 import { ArtifactStorageService, MAX_FILE_SIZE_IN_BYTES } from "@services/artifact.storage.service";
+import { StorageManager } from "@services/storage.manager";
 import { ApiError } from "@utils/error";
 import { NextFunction, Request, Response } from "express";
 import { getReasonPhrase, StatusCodes } from "http-status-codes";
-import * as fs from "node:fs";
-import * as ArtifactDAL from "@dal/artifact.dal";
+import { DeviceLocals } from "@middlewares/device.auth";
+import { Logger } from "@utils/logger";
+import { pipeline } from "node:stream/promises";
 import { inject, injectable } from "tsyringe";
 
 @injectable()
@@ -33,37 +35,54 @@ export class ArtifactStorageController {
     }
   }
 
-  // TODO move DAL logic to service layer.....
   async streamDownload(
     request: Request<ReleaseArtifactIdPathParams>,
-    response: Response,
+    response: Response<unknown, DeviceLocals>,
     next: NextFunction,
+  ): Promise<void> {
+    await this._streamArtifact(request, response, next, { releasedOnly: true });
+  }
+
+  async streamProjectDownload(
+    request: Request<ReleaseArtifactIdPathParams>,
+    response: Response<unknown, DeviceLocals>,
+    next: NextFunction,
+  ): Promise<void> {
+    await this._streamArtifact(request, response, next, { releasedOnly: false });
+  }
+
+  private async _streamArtifact(
+    request: Request<ReleaseArtifactIdPathParams>,
+    response: Response<unknown, DeviceLocals>,
+    next: NextFunction,
+    options: { releasedOnly: boolean },
   ): Promise<void> {
     try {
       const params = await ReleaseArtifactIdPathParamsSchema.parseAsync(request.params);
+      const artifact = await this._storage.getDownloadableArtifact(
+        params,
+        response.locals.project,
+        options,
+      );
 
-      const apiKey = request.get("x-api-key");
-      const projectId = request.get("x-project-id");
+      // open the file before sending headers so a missing blob becomes a proper error response....
+      const fileStream = await StorageManager.openReadStream(artifact.filename);
 
-      if (!apiKey) {
-        throw new ApiError("x-api-key header is required!", StatusCodes.BAD_REQUEST);
-      }
-
-      if (!projectId) {
-        throw new ApiError("x-project-id header is required!", StatusCodes.BAD_REQUEST);
-      }
-
-      const path = await this._storage.getBinaryFilePath(params);
-
-      const artifact = await ArtifactDAL.findArtifactById(params.artifactId);
-      if (!artifact) {
-        throw new ApiError("Artifact not found!", StatusCodes.BAD_REQUEST);
-      }
-      response.setHeader("content-length", artifact.size!);
+      response.setHeader("content-length", artifact.size);
       response.setHeader("content-type", "application/octet-stream");
       response.setHeader("cache-control", "no-cache");
-      fs.createReadStream(path).pipe(response);
+      await pipeline(fileStream, response);
     } catch (error) {
+      if (response.headersSent) {
+        // the device sees a truncated body and HTTPUpdate fails the size check....
+        Logger.error(`Artifact download interrupted: ${(error as Error).message}`);
+        response.destroy();
+        return;
+      }
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        next(new ApiError("Artifact file is missing from storage!", StatusCodes.NOT_FOUND));
+        return;
+      }
       next(error);
     }
   }
@@ -73,8 +92,11 @@ export class ArtifactStorageController {
     response: Response,
     next: NextFunction,
   ): Promise<void> {
+    // a file refused before it is saved is removed here, save() cleans up after itself....
+    let rejectedFile: string | undefined;
     try {
       const params = await ReleaseIdPathParamSchema.parseAsync(request.params);
+      rejectedFile = request.file?.filename;
 
       // ! [PRI-1] this does not work investigate the issue.......
       if (!request.file) {
@@ -90,6 +112,7 @@ export class ArtifactStorageController {
         throw new ApiError("Max file size limit is 8mb!", StatusCodes.BAD_REQUEST);
       }
 
+      rejectedFile = undefined;
       const artifact = await this._storage.save(request.file, params);
       response.status(StatusCodes.CREATED).json({
         id: artifact.id,
@@ -100,6 +123,7 @@ export class ArtifactStorageController {
         },
       });
     } catch (error) {
+      if (rejectedFile) await StorageManager.discardUpload(rejectedFile);
       next(error);
     }
   }

@@ -1,9 +1,11 @@
 import { db } from "@config/db.config";
+import { stagingGate } from "@utils/staging.gate";
 import * as ArtifactDAL from "@dal/artifact.dal";
 import * as ProjectDAL from "@dal/project.dal";
 import * as ReleaseDAL from "@dal/release.dal";
 import { Nullable, NullableOrUndefined } from "../types";
-import { ReleaseAttributesDTO } from "@models/release.model";
+import { Release, ReleaseAttributesDTO } from "@models/release.model";
+import { Project } from "@models/project.model";
 import { ProjectIdPathParam } from "@schemas/project.schema";
 import {
   ReleaseArtifactIdPathParams,
@@ -17,6 +19,11 @@ import * as Utils from "@utils/utils";
 import { StatusCodes } from "http-status-codes";
 import { inject, injectable } from "tsyringe";
 import { ReleaseCacheService } from "./cache.service";
+import * as DeviceReportDAL from "@dal/device.report.dal";
+import { PromotionGuardDTO } from "@schemas/release.schema";
+import * as LimitsService from "./limits.service";
+import * as ProjectDeviceDAL from "@dal/project.device.dal";
+import { StorageManager } from "./storage.manager";
 
 /**
  * @description currently under development
@@ -80,6 +87,8 @@ export class ArtifactReleaseService {
       throw new ApiError("Project not found!", StatusCodes.NOT_FOUND);
     }
 
+    await LimitsService.assertCanCreateRelease(project);
+
     if (!Utils.isSemver(version)) {
       throw new ApiError(
         `${version} is not a valid semantic version format!`,
@@ -124,6 +133,25 @@ export class ArtifactReleaseService {
     return release.getPublicId();
   }
 
+  // why a release of the project can't be deleted, null when it can....
+  public async deleteGuard(projectId: number): Promise<(release: Release) => string | null> {
+    const [productions, running] = await Promise.all([
+      ReleaseDAL.findTopProductionReleases(projectId, 2),
+      ProjectDeviceDAL.findRunningVersions(projectId),
+    ]);
+    const [current, previous] = productions.map((release) => release.getId());
+    return (release) => {
+      if (release.getId() === current) return "Devices run the current production release.";
+      if (release.getId() === previous) {
+        return "Revoking the current release falls back to this one.";
+      }
+      if (release.isRevoked() && running.has(release.getVersion())) {
+        return "Devices still run it and need it to roll back.";
+      }
+      return null;
+    };
+  }
+
   public async removeRelease(pathParam: ReleaseIdPathParam): Promise<void> {
     const { releaseId } = pathParam;
 
@@ -132,14 +160,36 @@ export class ArtifactReleaseService {
       throw new ApiError("Release not found!", StatusCodes.NOT_FOUND);
     }
 
-    if (release.isProduction()) {
-      throw new ApiError("Production release cannot be deleted!", StatusCodes.BAD_REQUEST);
+    // old production and revoked releases can go too, only the ones devices still need stay....
+    const blocked = (await this.deleteGuard(release.getProjectForeignKeyId()))(release);
+    if (blocked) {
+      throw new ApiError(blocked, StatusCodes.CONFLICT);
+    }
+
+    if (release.isProduction() || release.isRevoked()) {
+      const artifact = await ArtifactDAL.findArtifactByReleaseId(release.getId());
+      await ReleaseDAL.deleteReleaseWithArtifact(release.getId());
+      Logger.info("Release successfully deleted");
+      if (artifact) {
+        await StorageManager.destroy(artifact.getFileName(), { onDirectory: "storage" }).catch(
+          (error: Error) => Logger.warn(`Release file not removed: ${error.message}`),
+        );
+      }
+      return;
     }
 
     if (release.isDraft() || release.isStaging()) {
       try {
         await ReleaseDAL.deleteReleaseByPublicId(releaseId);
         Logger.info("Release successfully deleted");
+
+        // a deleted staging release must not keep being served from cache....
+        if (release.isStaging()) {
+          const project = await ProjectDAL.findProjectByInternalId(
+            release.getProjectForeignKeyId(),
+          );
+          if (project) await this._cache.invalidateCache(project.getPublicId(), "staging");
+        }
       } catch (error) {
         Logger.error(error as string);
         throw error;
@@ -165,15 +215,26 @@ export class ArtifactReleaseService {
       limit ?? 10,
       offset ?? 0,
     );
-    return releases.map((e) => e.toDTO());
+    const guard = await this.deleteGuard(project.getId());
+    return releases.map((e) => ({ ...e.toDTO(), deleteBlocked: guard(e) }));
   }
 
+  public async countReleases(
+    param: ProjectIdPathParam,
+    queryParam: ReleaseBaseQueryParam,
+  ): Promise<number> {
+    const project = await ProjectDAL.findProjectByPublicId(param.projectId);
+    if (!project) throw new ApiError("Project not found!", StatusCodes.NOT_FOUND);
+    return await ReleaseDAL.countReleases(project.getId(), queryParam.channel ?? "all");
+  }
+
+  // only the mutex holder fills the cache, losers read straight from the DB....
   public async getLatestRelease(
     queryParam: ReleaseChannelQueryParam,
-    projectId: string,
-    apiKey: string,
-  ): Promise<Nullable<ReleaseAttributesDTO>> {
+    project: Project,
+  ): Promise<ReleaseAttributesDTO> {
     const { channel } = queryParam;
+    const projectId = project.getPublicId();
     const { cacheKey, cachedData } = await this._cache.getChannelBased<ReleaseAttributesDTO>(
       projectId,
       channel,
@@ -186,32 +247,17 @@ export class ArtifactReleaseService {
 
     const isMutexLockAcquired = await this._cache.acquireMutexLock({ mutexKey: cacheKey });
     if (!isMutexLockAcquired) {
-      Logger.info("Mutex lock already acquired!");
-      return cachedData;
+      Logger.info(`Mutex lock for ${cacheKey} already held, reading from DB!`);
+      return await this._findLatestRelease(project, channel);
     }
 
     try {
       Logger.info("Mutex lock acquired!");
-      const project = await ProjectDAL.findProjectByPublicIdAndApiKey(projectId, apiKey);
-      if (!project) {
-        throw new ApiError("Project not found!", StatusCodes.NOT_FOUND);
-      }
-
-      const release = await ReleaseDAL.getLatestReleaseByProjectId(
-        project.getId(),
-        channel ?? "staging",
-      );
-
-      if (!release) {
-        throw new ApiError(
-          `Latest ${channel ?? "staging"} release not found!`,
-          StatusCodes.NOT_FOUND,
-        );
-      }
+      const release = await this._findLatestRelease(project, channel);
 
       const { isCached, cacheKey: key } = await this._cache.addChannelBased(
         projectId,
-        release.toDTO(),
+        release,
         channel,
       );
 
@@ -219,14 +265,22 @@ export class ArtifactReleaseService {
         Logger.info(`Release ${key} added to cache!`);
       }
 
-      return release.toDTO();
-    } catch (error) {
-      Logger.error((error as Error).message);
-      throw error;
+      return release;
     } finally {
       await this._cache.releaseMutexLock({ mutexKey: cacheKey });
       Logger.info("Mutex lock released!");
     }
+  }
+
+  private async _findLatestRelease(
+    project: Project,
+    channel: ReleaseChannelQueryParam["channel"],
+  ): Promise<ReleaseAttributesDTO> {
+    const release = await ReleaseDAL.getLatestReleaseByProjectId(project.getId(), channel);
+    if (!release) {
+      throw new ApiError(`Latest ${channel} release not found!`, StatusCodes.NOT_FOUND);
+    }
+    return release.toDTO();
   }
 
   public async revoke(pathParam: ReleaseArtifactIdPathParams): Promise<void> {
@@ -237,7 +291,7 @@ export class ArtifactReleaseService {
       throw new ApiError("Release not found!", StatusCodes.NOT_FOUND);
     }
 
-    const artifact = await ArtifactDAL.findArtifactById(artifactId);
+    const artifact = await ArtifactDAL.findReleaseArtifactById(release.getId(), artifactId);
     if (!artifact) {
       throw new ApiError("Artifact file not found!", StatusCodes.NOT_FOUND);
     }
@@ -246,7 +300,9 @@ export class ArtifactReleaseService {
       throw new ApiError("Only production releases can be revoked only!", StatusCodes.BAD_REQUEST);
     }
 
-    const latestRelease = await ReleaseDAL.getLatestProductionRelease();
+    const latestRelease = await ReleaseDAL.getLatestProductionRelease(
+      release.getProjectForeignKeyId(),
+    );
     if (!latestRelease) {
       throw new ApiError("No production release found!", StatusCodes.NOT_FOUND);
     }
@@ -277,7 +333,10 @@ export class ArtifactReleaseService {
     }
   }
 
-  public async promoteToProduction(pathParam: ReleaseArtifactIdPathParams): Promise<void> {
+  public async promoteToProduction(
+    pathParam: ReleaseArtifactIdPathParams,
+    guard: PromotionGuardDTO = { confirmVersion: "" },
+  ): Promise<void> {
     const { releaseId, artifactId } = pathParam;
 
     const release = await ReleaseDAL.findReleaseByPublicId(releaseId);
@@ -313,6 +372,23 @@ export class ArtifactReleaseService {
       throw new ApiError("Release already locked as a production channel!", StatusCodes.CONFLICT);
     }
 
+    // final challenge: the version has to be typed for every promotion....
+    if (guard.confirmVersion.trim().replace(/^v/i, "") !== release.getVersion()) {
+      throw new ApiError(
+        `Type v${release.getVersion()} to confirm the promotion.`,
+        StatusCodes.BAD_REQUEST,
+      );
+    }
+
+    // staging gate: a staging device has to confirm this build works, unless forced....
+    const [verified] = await DeviceReportDAL.getRollout(project.getId(), release.getId());
+    if (!stagingGate(Number(verified?.updated ?? 0)).passed && !guard.force) {
+      throw new ApiError(
+        "No staging device has confirmed this release yet. Test it on a staging device first, or promote anyway.",
+        StatusCodes.CONFLICT,
+      );
+    }
+
     if (release.isStaging()) {
       const transaction = await db.transaction();
       try {
@@ -342,5 +418,25 @@ export class ArtifactReleaseService {
         throw error;
       }
     }
+  }
+
+  // changelogs stay editable until the release is locked in production....
+  public async updateChangelog(release: Release, changelog: string): Promise<ReleaseAttributesDTO> {
+    if (release.isProduction() || release.isRevoked()) {
+      throw new ApiError(
+        `The changelog of a ${release.getChannel()} release is locked.`,
+        StatusCodes.CONFLICT,
+      );
+    }
+
+    await ReleaseDAL.updateChangelog(release.getPublicId(), changelog);
+
+    if (release.isStaging()) {
+      const project = await ProjectDAL.findProjectByInternalId(release.getProjectForeignKeyId());
+      if (project) await this._cache.invalidateCache(project.getPublicId(), "staging");
+    }
+
+    const updated = await ReleaseDAL.findReleaseWithArtifact(release.getPublicId());
+    return updated!.toDTO();
   }
 }

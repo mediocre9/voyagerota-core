@@ -1,4 +1,4 @@
-import { Project } from "@models/project.model";
+import { DormantNotice, Project } from "@models/project.model";
 import { generateApiKey } from "@utils/utils";
 import sequelize, { Sequelize, Transaction } from "sequelize";
 import { Op } from "sequelize";
@@ -6,6 +6,8 @@ import { Nullable } from "../types";
 import { Release } from "@models/release.model";
 import { Artifact } from "@models/artifact.model";
 import { User } from "@models/index";
+import { OutBox, OutBoxState } from "@models/outbox.model";
+import { db } from "@config/db.config";
 
 export type ProjectData = {
   userId: number;
@@ -89,6 +91,18 @@ export async function findProjectsByUserId(userId: number): Promise<readonly Pro
     order: [[sequelize.col("flatten_version"), "DESC"]],
     where: { user_id_fk: userId },
   });
+}
+
+// just the ids, for counting things per project....
+export async function findProjectIdsByUserId(userId: number): Promise<readonly Project[]> {
+  return await Project.findAll({
+    where: { user_id_fk: userId },
+    attributes: ["id", "public_id"],
+  });
+}
+
+export async function countProjectsByUserId(userId: number): Promise<number> {
+  return await Project.count({ where: { user_id_fk: userId } });
 }
 
 export async function findProjectByPublicId(
@@ -218,5 +232,136 @@ export async function updateProjectSuspendStatus(
       },
       transaction: transaction,
     },
+  );
+}
+
+export async function updateRolloutSettings(
+  projectId: number,
+  settings: { failure_alert_count?: number; failure_alert_percent?: number; auto_revoke?: boolean },
+): Promise<void> {
+  const values = Object.fromEntries(Object.entries(settings).filter(([, v]) => v !== undefined));
+  await Project.update(values, { where: { id: projectId } });
+}
+
+export async function findIdleProjects(limit: number, date: Date): Promise<readonly Project[]> {
+  return await Project.findAll({
+    include: [
+      { model: Release, as: "Releases" },
+      { model: User, as: "User" },
+    ],
+    where: {
+      last_activity: {
+        [Op.lte]: date,
+      },
+    },
+    order: [
+      [sequelize.col("last_activity"), "ASC"],
+      [{ model: Release, as: "Releases" }, "id", "ASC"],
+    ],
+    limit: limit,
+  });
+}
+
+export async function scheduleDormantDeletion(
+  projectId: number,
+  notice: DormantNotice,
+  scheduledAt: Date,
+): Promise<void> {
+  await Project.update(
+    { dormant_notice: notice, deletion_scheduled_at: scheduledAt, is_suspended: true },
+    { where: { id: projectId } },
+  );
+}
+
+export async function clearDormantSchedule(projectId: number): Promise<void> {
+  await Project.update(
+    {
+      last_activity: new Date(),
+      is_suspended: false,
+      dormant_notice: null,
+      deletion_scheduled_at: null,
+    },
+    { where: { id: projectId } },
+  );
+}
+
+// only after the final notice went out, so nobody is deleted without being told....
+export async function findProjectsDueForDeletion(
+  date: Date,
+  limit: number,
+): Promise<readonly Project[]> {
+  return await Project.findAll({
+    include: [{ model: User, as: "User" }],
+    where: {
+      deletion_scheduled_at: { [Op.lte]: date },
+      dormant_notice: "final",
+    },
+    limit: limit,
+  });
+}
+
+// only projects whose files were already cleaned up, outbox rows and releases go first because of the foreign keys....
+export async function purgeCleanedUpProjects(date: Date): Promise<number> {
+  const projects = await Project.findAll({
+    where: { deleted_at: { [Op.lte]: date } },
+    attributes: ["id"],
+    paranoid: false,
+  });
+  if (projects.length === 0) return 0;
+
+  const pending = await OutBox.findAll({
+    where: {
+      project_id_fk: projects.map((project) => project.id!),
+      state: { [Op.ne]: OutBoxState.PROCESSED },
+    },
+    attributes: ["project_id_fk"],
+  });
+  const waiting = new Set(pending.map((outbox) => outbox.project_id_fk));
+  const ids = projects.map((project) => project.id!).filter((id) => !waiting.has(id));
+  return await purgeProjects(ids);
+}
+
+// removes soft deleted projects for good, outbox rows and releases first for the foreign keys....
+export async function purgeProjects(ids: number[]): Promise<number> {
+  if (ids.length === 0) return 0;
+
+  return await db.transaction(async (transaction) => {
+    await OutBox.destroy({
+      where: { project_id_fk: ids },
+      transaction: transaction,
+      force: true,
+    });
+    // artifacts and device rows cascade from here....
+    await Release.destroy({
+      where: { project_id_fk: ids },
+      transaction: transaction,
+      force: true,
+    });
+    return await Project.destroy({
+      where: { id: ids },
+      transaction: transaction,
+      force: true,
+    });
+  });
+}
+
+// the owner's deleted projects that can still be restored, newest first....
+export async function findDeletedProjectsByUserId(userId: number): Promise<readonly Project[]> {
+  return await Project.findAll({
+    where: { user_id_fk: userId, deleted_at: { [Op.ne]: null } },
+    attributes: ["public_id", "project_name", "board_type", "deleted_at"],
+    order: [["deleted_at", "DESC"]],
+    paranoid: false,
+  });
+}
+
+export async function renameProject(
+  projectId: number,
+  name: string,
+  transaction?: Transaction,
+): Promise<void> {
+  await Project.update(
+    { project_name: name },
+    { where: { id: projectId }, transaction: transaction, paranoid: false },
   );
 }

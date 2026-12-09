@@ -5,6 +5,8 @@ import { generateApiKey } from "@utils/utils";
 import { DataTypes, InferAttributes, InferCreationAttributes, Model } from "sequelize";
 import { Release } from "./release.model";
 
+export type DormantNotice = "warned" | "reminded" | "final";
+
 export class Project extends Model<InferAttributes<Project>, InferCreationAttributes<Project>> {
   declare id?: number;
   declare public_id?: string;
@@ -18,6 +20,11 @@ export class Project extends Model<InferAttributes<Project>, InferCreationAttrib
   declare last_activity?: Date | null;
   declare updated_at?: Date | null;
   declare deleted_at?: Date | null;
+  declare failure_alert_count?: number;
+  declare failure_alert_percent?: number;
+  declare auto_revoke?: boolean;
+  declare deletion_scheduled_at?: Date | null;
+  declare dormant_notice?: DormantNotice | null;
 
   getPublicId() {
     return this.getDataValue("public_id")!;
@@ -119,12 +126,35 @@ Project.init(
       allowNull: true,
       defaultValue: false,
     },
+    failure_alert_count: {
+      type: DataTypes.INTEGER.UNSIGNED,
+      allowNull: true,
+      defaultValue: 3,
+    },
+    failure_alert_percent: {
+      type: DataTypes.INTEGER.UNSIGNED,
+      allowNull: true,
+      defaultValue: 20,
+    },
+    auto_revoke: {
+      type: DataTypes.BOOLEAN,
+      allowNull: true,
+      defaultValue: false,
+    },
     last_activity: {
       type: DataTypes.DATE,
       allowNull: true,
       defaultValue() {
         return new Date();
       },
+    },
+    deletion_scheduled_at: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
+    dormant_notice: {
+      type: DataTypes.STRING(16),
+      allowNull: true,
     },
     updated_at: {
       type: DataTypes.DATE,

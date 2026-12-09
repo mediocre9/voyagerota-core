@@ -2,7 +2,6 @@ import z from "zod";
 
 export const ProjectSchema = z.object(
   {
-    userId: z.string("userId is required!").nonempty("userId field is empty!").trim(),
     projectName: z
       .string("projectName is required!")
       .nonempty("projectName field is empty!")
@@ -11,7 +10,7 @@ export const ProjectSchema = z.object(
       error: "boardType field is required either with ESP32 or ESP8266!",
     }),
   },
-  { error: "userId, projectName and boardType [ESP32 or ESP8266] is required!" }
+  { error: "projectName and boardType [ESP32 or ESP8266] is required!" },
 );
 
 export const ProjectIdQueryParamSchema = z.object({
@@ -23,6 +22,11 @@ export const ProjectIdPathParamSchema = z.object({
     .string("projectId path param is required!")
     .nonempty("projectId path param is empty!")
     .trim(),
+});
+
+// the typed confirmation, only checked for projects that reach real boards....
+export const ProjectDeleteSchema = z.object({
+  confirm: z.string().trim().optional(),
 });
 
 export type ProjectIdQueryParam = z.infer<typeof ProjectIdQueryParamSchema>;
