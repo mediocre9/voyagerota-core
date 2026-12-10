@@ -1,0 +1,95 @@
+# typecheck, lint, boot every service against a fresh database, and look for leaks....
+name: CI
+
+on:
+  push:
+    branches: [main, development, unstable, "ci/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Typecheck and lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npx eslint src
+
+  smoke:
+    name: Boot smoke test
+    runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_DATABASE: voyager_ci
+          MARIADB_USER: voyager
+          MARIADB_PASSWORD: voyager
+          MARIADB_ROOT_PASSWORD: root
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    # throwaway values for the ci database only, clerk stays off so dashboard apis answer 401....
+    env:
+      ENVIRONMENT: development
+      PORT: 8080
+      BASE_URL: http://localhost
+      DB_HOST: 127.0.0.1
+      DB_PORT: 3306
+      DB_NAME: voyager_ci
+      DB_USERNAME: voyager
+      DB_PASSWORD: voyager
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: bash .github/scripts/smoke.sh
+
+  security:
+    name: Audit and secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # only what ships to the server, dev tools don't run in production....
+      - name: npm audit
+        run: npm audit --omit=dev --audit-level=high
+
+      # pinned release with a checksum, scans every commit of this branch....
+      - name: gitleaks
+        env:
+          GITLEAKS_VERSION: 8.24.3
+          GITLEAKS_SHA256: 9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c
+        run: |
+          curl -sSL -o gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tgz" | sha256sum -c -
+          tar xzf gitleaks.tgz gitleaks
+          ./gitleaks git --no-banner --redact --log-opts="HEAD" .
