@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # deploys core and web together, rolls back by itself if the api doesn't come up....
-# usage: sudo bash deploy.sh                 latest of the branch (unstable)
+# usage: sudo bash deploy.sh                 latest of the branch (main)
 #        sudo bash deploy.sh <ref>           a tag or commit, the same ref in both repos
 #        sudo bash deploy.sh <core>:<web>    different refs for core and web
 #        sudo bash deploy.sh --rollback      the previous good deploy
@@ -9,7 +9,7 @@ set -Eeuo pipefail
 APP_USER="voyager"
 BASE="/opt/voyagerota"
 WEB_ROOT="/var/www/voyagerota"
-BRANCH="${BRANCH:-unstable}"
+BRANCH="${BRANCH:-main}"
 STATE="$BASE/deploys.log"
 SERVICES=(voyager-workers voyager-crons voyager-api)
 KEEP_RELEASES=5

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# the only command the github actions key can run, checks the request and runs deploy.sh....
+# installed to /usr/local/bin/voyager-deploy by ci-access.sh, owned by root....
+# accepted requests:
+#   deploy <core> <web>   each one a full 40 character commit or "main"
+#   rollback              the previous good deploy
+#   status                the last few deploys
+set -Eeuo pipefail
+
+BASE="/opt/voyagerota"
+DEPLOY_SH="$BASE/core/deploy/deploy.sh"
+LOCK="/run/lock/voyagerota-deploy.lock"
+
+# over ssh the request arrives in SSH_ORIGINAL_COMMAND, through sudo as arguments....
+if [[ $EUID -ne 0 ]]; then
+  read -r -a REQ <<< "${SSH_ORIGINAL_COMMAND:-}"
+  exec sudo -n /usr/local/bin/voyager-deploy "${REQ[@]}"
+fi
+
+ref_ok() { [[ "$1" =~ ^[0-9a-f]{40}$ || "$1" == "main" ]]; }
+as_ref() { [[ "$1" == "main" ]] && echo "origin/main" || echo "$1"; }
+refuse() { echo "voyager-deploy: $1" >&2; exit 2; }
+
+case "${1:-}" in
+  deploy)
+    [[ $# -eq 3 ]] || refuse "usage: deploy <core> <web>"
+    ref_ok "$2" && ref_ok "$3" || refuse "refs must be a full commit or main"
+    ARGS=("$(as_ref "$2"):$(as_ref "$3")")
+    ;;
+  rollback)
+    [[ $# -eq 1 ]] || refuse "usage: rollback"
+    ARGS=(--rollback)
+    ;;
+  status)
+    tail -n 5 "$BASE/deploys.log" 2>/dev/null || echo "no deploys yet"
+    exit 0
+    ;;
+  *)
+    refuse "unknown request, use deploy, rollback or status"
+    ;;
+esac
+
+# one deploy at a time, a second one from the other repo waits its turn....
+exec 9>"$LOCK"
+if ! flock -w 900 9; then refuse "another deploy is still running"; fi
+
+# run a copy, the checkout inside deploy.sh replaces the file it would be reading....
+RUN="$(mktemp /tmp/voyager-deploy.XXXXXX.sh)"
+trap 'rm -f "$RUN"' EXIT
+cp "$DEPLOY_SH" "$RUN"
+bash "$RUN" "${ARGS[@]}"

@@ -10,7 +10,7 @@ BASE="/opt/voyagerota"
 WEB_ROOT="/var/www/voyagerota"
 CORE_REPO="git@github-core:mediocre9/voyagerota-core.git"
 WEB_REPO="git@github-web:mediocre9/voyagerota-web.git"
-BRANCH="${BRANCH:-unstable}"
+BRANCH="${BRANCH:-main}"
 NODE_MAJOR=22
 
 step() { printf '\n\033[1;32m== %s\033[0m\n' "$1"; }
