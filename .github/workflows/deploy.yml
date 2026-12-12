@@ -1,0 +1,103 @@
+# deploys main to the droplet once CI is green, or by hand from the actions tab....
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Deploy, or go back to the previous good deploy
+        type: choice
+        options: [deploy, rollback]
+        default: deploy
+      core:
+        description: Core commit, full 40 characters (empty for the latest main)
+        required: false
+      web:
+        description: Web commit, full 40 characters (empty for the latest main)
+        required: false
+
+permissions:
+  contents: read
+
+# one deploy at a time from this repo, the server also locks against the web repo....
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to production
+    # only a green CI run from a push to main, never from a pull request....
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment:
+      name: production
+      url: https://voyagerota.com
+    steps:
+      - name: Pick what to deploy
+        id: req
+        env:
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ inputs.action }}
+          IN_CORE: ${{ inputs.core }}
+          IN_WEB: ${{ inputs.web }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          ok() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
+          if [[ "$EVENT" == "workflow_dispatch" && "$ACTION" == "rollback" ]]; then
+            echo "cmd=rollback" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [[ "$EVENT" == "workflow_run" ]]; then
+            core="$RUN_SHA"; web="main"
+          else
+            core="${IN_CORE:-main}"; web="${IN_WEB:-main}"
+          fi
+          for ref in "$core" "$web"; do
+            [[ "$ref" == "main" ]] || ok "$ref" || { echo "::error::$ref is not a full commit or main"; exit 1; }
+          done
+          echo "cmd=deploy $core $web" >> "$GITHUB_OUTPUT"
+          echo "Deploying core $core, web $web" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up the ssh key
+        env:
+          KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          [[ -n "$KEY" && -n "$KNOWN" ]] || { echo "::error::DEPLOY_SSH_KEY or DEPLOY_KNOWN_HOSTS is missing, see deploy/CICD.md"; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          printf '%s\n' "$KNOWN" > ~/.ssh/known_hosts && chmod 644 ~/.ssh/known_hosts
+
+      - name: Run the deploy on the server
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          CMD: ${{ steps.req.outputs.cmd }}
+        run: |
+          ssh -i ~/.ssh/deploy -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 \
+            -o ServerAliveInterval=30 "deployer@$HOST" "$CMD"
+
+      - name: Check the sites answer
+        run: |
+          check() {
+            for _ in $(seq 1 10); do
+              if curl -fsS -o /dev/null --max-time 10 "$1"; then echo "ok   $1"; return 0; fi
+              sleep 6
+            done
+            echo "::error::$1 did not answer"; return 1
+          }
+          fail=0
+          for url in https://api.voyagerota.com/health https://voyagerota.com https://docs.voyagerota.com https://app.voyagerota.com; do
+            check "$url" || fail=1
+          done
+          exit $fail
+
+      - name: Remove the key
+        if: always()
+        run: rm -f ~/.ssh/deploy

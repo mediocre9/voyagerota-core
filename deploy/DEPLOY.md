@@ -102,9 +102,11 @@ cd /opt/voyagerota/core && sudo -u voyager npm run storage:migrate
 
 ## Everyday
 
+Merging into `main` deploys by itself once CI is green, see [CICD.md](CICD.md). The commands below still work by hand.
+
 | Task | Command |
 |---|---|
-| Deploy the latest `unstable` | `sudo bash /opt/voyagerota/core/deploy/deploy.sh` |
+| Deploy the latest `main` | `sudo bash /opt/voyagerota/core/deploy/deploy.sh` |
 | Deploy a tag or commit | `sudo bash /opt/voyagerota/core/deploy/deploy.sh v1.0.0` |
 | Different refs for core and web | `sudo bash /opt/voyagerota/core/deploy/deploy.sh <core>:<web>` |
 | Go back to the previous deploy | `sudo bash /opt/voyagerota/core/deploy/deploy.sh --rollback` |
