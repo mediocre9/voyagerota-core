@@ -2,6 +2,8 @@
 
 Backend platform for managing over-the-air (OTA) firmware releases for embedded devices.
 
+[![CI](https://github.com/mediocre9/voyagerota-core/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mediocre9/voyagerota-core/actions/workflows/ci.yml)
+[![Deploy](https://github.com/mediocre9/voyagerota-core/actions/workflows/deploy.yml/badge.svg?branch=main)](https://github.com/mediocre9/voyagerota-core/actions/workflows/deploy.yml)
 [![License](https://img.shields.io/github/license/mediocre9/voyagerota-core?color=0891B2)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-22-339933?logo=node.js&logoColor=white)](#)
 [![SDK](https://img.shields.io/badge/VoyagerOTAClient%20SDK-v6.0.0-8B5CF6)](https://github.com/mediocre9/VoyagerOTAClient/releases/tag/v6.0.0)
