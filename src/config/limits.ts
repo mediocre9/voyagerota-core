@@ -1,6 +1,6 @@
 // one free service, the same limits for every account....
 export const LIMITS = {
-  projects: 3,
+  projects: 2,
   devicesPerProject: 3,
   releasesPerProject: 25,
   historyPerDevice: 25,
